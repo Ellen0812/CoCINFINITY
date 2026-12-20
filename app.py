@@ -5,6 +5,7 @@ from collections import defaultdict
 from math import prod
 
 import pandas as pd
+import plotly.express as px
 import requests
 import streamlit as st
 
@@ -51,8 +52,10 @@ MODES = [
     "🎟️ 純 N 串 1",
     "🛡️ 2 串 1 容錯",
     "🎯 單場獨立",
+    "🔱 Trixie (3場4注)",
     "🗻 富士組合 (3場7注 Patent)",
     "🗽 洋基組合 (4場11注 Yankee)",
+    "🍀 Lucky 15 (4場15注)",
     "⚡ 4 串 6 (4場6組2串1)",
 ]
 CURRENCIES = {
@@ -61,7 +64,11 @@ CURRENCIES = {
     "港幣 (HKD)": "HK$",
     "美金 (USD)": "US$",
 }
-COLS = ["id", "match_id", "match", "time", "type", "pick", "odds", "prob", "ev", "home", "away", "label", "hs", "aws"]
+COLS = [
+    "id", "match_id", "match", "time", "type", "pick",
+    "odds", "prob", "ev", "home", "away", "label", "hs", "aws",
+    "commence_dt",
+]
 TZ = dt.timezone(dt.timedelta(hours=8))
 LOG_PATH = "data/picks.csv"
 
@@ -81,6 +88,21 @@ def fair(prices: list[float]) -> list[float]:
     return [x / total for x in inv]
 
 
+def format_countdown(commence_dt: dt.datetime, now_utc: dt.datetime) -> str:
+    """計算並格式化距離開賽的剩餘時間"""
+    diff = int((commence_dt - now_utc).total_seconds())
+    if diff <= 0:
+        return "已開賽"
+    days, rem = divmod(diff, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, _ = divmod(rem, 60)
+    if days > 0:
+        return f"剩 {days} 天 {hours} 小時"
+    if hours > 0:
+        return f"剩 {hours} 小時 {minutes} 分"
+    return f"🔥 剩 {minutes} 分（即將開賽）"
+
+
 def build_tickets(items: list[dict], mode: str) -> tuple[list[tuple], str | None]:
     """統一處理複式組合拆單邏輯，回傳 (注單列表, 錯誤訊息)"""
     n = len(items)
@@ -95,14 +117,26 @@ def build_tickets(items: list[dict], mode: str) -> tuple[list[tuple], str | None
         return list(itertools.combinations(items, 2)), None
     if mode == "🎯 單場獨立":
         return [(i,) for i in items], None
+
+    # 3 場專屬組合
+    if mode == "🔱 Trixie (3場4注)":
+        if n != 3:
+            return [], "⚠️ Trixie **專用 3 場賽事**！請調整勾選數量至 3 場。"
+        return [c for r in (2, 3) for c in itertools.combinations(items, r)], None
     if mode == "🗻 富士組合 (3場7注 Patent)":
         if n != 3:
             return [], "⚠️ 富士組合 (Patent) **專用 3 場賽事**！請調整勾選數量至 3 場。"
         return [c for r in (1, 2, 3) for c in itertools.combinations(items, r)], None
+
+    # 4 場專屬組合
     if mode == "🗽 洋基組合 (4場11注 Yankee)":
         if n != 4:
             return [], "⚠️ 洋基組合 (Yankee) **專用 4 場賽事**！請調整勾選數量至 4 場。"
         return [c for r in (2, 3, 4) for c in itertools.combinations(items, r)], None
+    if mode == "🍀 Lucky 15 (4場15注)":
+        if n != 4:
+            return [], "⚠️ Lucky 15 **專用 4 場賽事**！請調整勾選數量至 4 場。"
+        return [c for r in (1, 2, 3, 4) for c in itertools.combinations(items, r)], None
     if mode == "⚡ 4 串 6 (4場6組2串1)":
         if n != 4:
             return [], "⚠️ 4 串 6 **專用 4 場賽事**！請調整勾選數量至 4 場。"
@@ -119,8 +153,18 @@ def clear_cart():
 
 
 def toggle_cart_item(item_id: str, record: dict):
-    """Checkbox 狀態變更 callback"""
-    if st.session_state.get(f"chk_{item_id}", False):
+    """Checkbox 狀態變更 callback：同一場賽事僅允許勾選單一玩法（自動替換舊選項）"""
+    chk_key = f"chk_{item_id}"
+    if st.session_state.get(chk_key, False):
+        target_match = record["match_id"]
+        for existing_id, existing_rec in list(st.session_state.cart.items()):
+            if existing_id != item_id and existing_rec.get("match_id") == target_match:
+                st.session_state.cart.pop(existing_id, None)
+                st.session_state[f"chk_{existing_id}"] = False
+                st.toast(
+                    f"已將同場賽事選項替換為「{record['label']}」",
+                    icon="🔄",
+                )
         st.session_state.cart[item_id] = record
     else:
         st.session_state.cart.pop(item_id, None)
@@ -128,20 +172,26 @@ def toggle_cart_item(item_id: str, record: dict):
 
 # ---------------------------- 資料載入 ----------------------------
 def load_cpbl_mock() -> tuple[pd.DataFrame, str | None]:
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    t1_dt = now_utc + dt.timedelta(hours=2, minutes=30)
+    t2_dt = now_utc + dt.timedelta(minutes=45)
+    t1_str = t1_dt.astimezone(TZ).strftime("%m-%d %H:%M")
+    t2_str = t2_dt.astimezone(TZ).strftime("%m-%d %H:%M")
+
     rows = [
-        ("cpbl1|不讓分|中信兄弟 勝 (主)", "cpbl1", "中信兄弟 (主) vs 統一7-ELEVEn獅 (客)", "18:35", "不讓分", "中信兄弟 勝 (主)", 1.75, 0.54, 0.05, "中信兄弟", "統一7-ELEVEn獅", "中信兄弟 獨贏", "中信兄弟", "統一7-ELEVEn獅"),
-        ("cpbl1|不讓分|統一7-ELEVEn獅 勝 (客)", "cpbl1", "中信兄弟 (主) vs 統一7-ELEVEn獅 (客)", "18:35", "不讓分", "統一7-ELEVEn獅 勝 (客)", 1.95, 0.46, -0.10, "中信兄弟", "統一7-ELEVEn獅", "統一獅 獨贏", "中信兄弟", "統一7-ELEVEn獅"),
-        ("cpbl1|讓分盤|中信兄弟 讓分 (-1.5)", "cpbl1", "中信兄弟 (主) vs 統一7-ELEVEn獅 (客)", "18:35", "讓分盤", "中信兄弟 讓分 (-1.5)", 2.15, 0.43, -0.07, "中信兄弟", "統一7-ELEVEn獅", "中信兄弟 讓 -1.5", "中信兄弟", "統一7-ELEVEn獅"),
-        ("cpbl1|讓分盤|統一7-ELEVEn獅 受讓 (+1.5)", "cpbl1", "中信兄弟 (主) vs 統一7-ELEVEn獅 (客)", "18:35", "讓分盤", "統一7-ELEVEn獅 受讓 (+1.5)", 1.65, 0.57, 0.04, "中信兄弟", "統一7-ELEVEn獅", "統一獅 受讓 +1.5", "中信兄弟", "統一7-ELEVEn獅"),
-        ("cpbl2|不讓分|樂天桃猿 勝 (主)", "cpbl2", "樂天桃猿 (主) vs 味全龍 (客)", "18:35", "不讓分", "樂天桃猿 勝 (主)", 1.80, 0.52, 0.04, "樂天桃猿", "味全龍", "樂天桃猿 獨贏", "樂天桃猿", "味全龍"),
-        ("cpbl2|不讓分|味全龍 勝 (客)", "cpbl2", "樂天桃猿 (主) vs 味全龍 (客)", "18:35", "不讓分", "味全龍 勝 (客)", 1.90, 0.48, -0.08, "樂天桃猿", "味全龍", "味全龍 獨贏", "樂天桃猿", "味全龍"),
-        ("cpbl2|大小分|大分 8.5", "cpbl2", "樂天桃猿 (主) vs 味全龍 (客)", "18:35", "大小分", "大分 8.5", 1.75, 0.54, 0.05, "樂天桃猿", "味全龍", "大分 8.5", "樂天桃猿", "味全龍"),
-        ("cpbl2|大小分|小分 8.5", "cpbl2", "樂天桃猿 (主) vs 味全龍 (客)", "18:35", "大小分", "小分 8.5", 1.95, 0.46, -0.10, "樂天桃猿", "味全龍", "小分 8.5", "樂天桃猿", "味全龍"),
+        ("cpbl1|不讓分|中信兄弟 勝 (主)", "cpbl1", "中信兄弟 (主) vs 統一7-ELEVEn獅 (客)", t1_str, "不讓分", "中信兄弟 勝 (主)", 1.75, 0.54, 0.05, "中信兄弟", "統一7-ELEVEn獅", "中信兄弟 獨贏", "中信兄弟", "統一7-ELEVEn獅", t1_dt),
+        ("cpbl1|不讓分|統一7-ELEVEn獅 勝 (客)", "cpbl1", "中信兄弟 (主) vs 統一7-ELEVEn獅 (客)", t1_str, "不讓分", "統一7-ELEVEn獅 勝 (客)", 1.95, 0.46, -0.10, "中信兄弟", "統一7-ELEVEn獅", "統一獅 獨贏", "中信兄弟", "統一7-ELEVEn獅", t1_dt),
+        ("cpbl1|讓分盤|中信兄弟 讓分 (-1.5)", "cpbl1", "中信兄弟 (主) vs 統一7-ELEVEn獅 (客)", t1_str, "讓分盤", "中信兄弟 讓分 (-1.5)", 2.15, 0.43, -0.07, "中信兄弟", "統一7-ELEVEn獅", "中信兄弟 讓 -1.5", "中信兄弟", "統一7-ELEVEn獅", t1_dt),
+        ("cpbl1|讓分盤|統一7-ELEVEn獅 受讓 (+1.5)", "cpbl1", "中信兄弟 (主) vs 統一7-ELEVEn獅 (客)", t1_str, "讓分盤", "統一7-ELEVEn獅 受讓 (+1.5)", 1.65, 0.57, 0.04, "中信兄弟", "統一7-ELEVEn獅", "統一獅 受讓 +1.5", "中信兄弟", "統一7-ELEVEn獅", t1_dt),
+        ("cpbl2|不讓分|樂天桃猿 勝 (主)", "cpbl2", "樂天桃猿 (主) vs 味全龍 (客)", t2_str, "不讓分", "樂天桃猿 勝 (主)", 1.80, 0.52, 0.04, "樂天桃猿", "味全龍", "樂天桃猿 獨贏", "樂天桃猿", "味全龍", t2_dt),
+        ("cpbl2|不讓分|味全龍 勝 (客)", "cpbl2", "樂天桃猿 (主) vs 味全龍 (客)", t2_str, "不讓分", "味全龍 勝 (客)", 1.90, 0.48, -0.08, "樂天桃猿", "味全龍", "味全龍 獨贏", "樂天桃猿", "味全龍", t2_dt),
+        ("cpbl2|大小分|大分 8.5", "cpbl2", "樂天桃猿 (主) vs 味全龍 (客)", t2_str, "大小分", "大分 8.5", 1.75, 0.54, 0.05, "樂天桃猿", "味全龍", "大分 8.5", "樂天桃猿", "味全龍", t2_dt),
+        ("cpbl2|大小分|小分 8.5", "cpbl2", "樂天桃猿 (主) vs 味全龍 (客)", t2_str, "大小分", "小分 8.5", 1.95, 0.46, -0.10, "樂天桃猿", "味全龍", "小分 8.5", "樂天桃猿", "味全龍", t2_dt),
     ]
     return pd.DataFrame(rows, columns=COLS), None
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=120, show_spinner=False)
 def load_odds(api_key: str, sport: str) -> tuple[pd.DataFrame | None, str | None]:
     if sport == "custom_cpbl":
         return load_cpbl_mock()
@@ -165,13 +215,19 @@ def load_odds(api_key: str, sport: str) -> tuple[pd.DataFrame | None, str | None
     if not data:
         return None, "目前暫無開盤數據"
 
+    now_utc = dt.datetime.now(dt.timezone.utc)
     rows = []
     for m in data:
+        commence_dt = dt.datetime.fromisoformat(m["commence_time"].replace("Z", "+00:00"))
+        # 只保留尚未開賽（當下可下注）的賽事
+        if commence_dt <= now_utc:
+            continue
+
         home, away, mid = m["home_team"], m["away_team"], m["id"]
         home_cn, away_cn = cn(home), cn(away)
         home_sn, away_sn = sn(home), sn(away)
         title = f"{home_cn} (主) vs {away_cn} (客)"
-        t = dt.datetime.fromisoformat(m["commence_time"].replace("Z", "+00:00")).astimezone(TZ).strftime("%m-%d %H:%M")
+        t = commence_dt.astimezone(TZ).strftime("%m-%d %H:%M")
 
         agg = defaultdict(lambda: [[], 0.0])
         for bk in m.get("bookmakers", []):
@@ -192,6 +248,7 @@ def load_odds(api_key: str, sport: str) -> tuple[pd.DataFrame | None, str | None
                 f"{mid}|{typ}|{pick}", mid, title, t, typ, pick,
                 round(odds, 2), round(p, 4), round(p * odds - 1, 3),
                 home_cn, away_cn, label, home_sn, away_sn,
+                commence_dt,
             ))
 
         for (mk, name, pt), (p, o) in res.items():
@@ -208,6 +265,9 @@ def load_odds(api_key: str, sport: str) -> tuple[pd.DataFrame | None, str | None
             elif mk == "totals" and pt is not None:
                 side = "大" if name == "Over" else "小"
                 add_row("大小分", f"{side}分 {pt}", o, p, f"{side}分 {pt}")
+
+    if not rows:
+        return None, "目前暫無尚未開賽的可下注賽事"
 
     return pd.DataFrame(rows, columns=COLS), None
 
@@ -310,34 +370,62 @@ def betslip(items: list[dict], mode: str, budget: float, curr_symbol: str):
         })
     st.dataframe(pd.DataFrame(ticket_rows), use_container_width=True, hide_index=True)
 
-    # 4串6 vs Yankee 對比分析（複用 build_tickets）
-    if len(items) == 4 and ("Yankee" in mode or "4 串 6" in mode):
+    # 4串6 vs Yankee vs Lucky 15 對比分析
+    if len(items) == 4 and any(k in mode for k in ("Yankee", "4 串 6", "Lucky 15")):
         st.markdown("---")
-        st.subheader("📊 4串6 vs Yankee（洋基組合）對比分析")
-        y_tickets, _ = build_tickets(items, "🗽 洋基組合 (4場11注 Yankee)")
+        st.subheader("📊 4場複式組合最高派彩對比")
         c6_tickets, _ = build_tickets(items, "⚡ 4 串 6 (4場6組2串1)")
-        y_max = sum((budget / len(y_tickets)) * prod(i["odds"] for i in tk) for tk in y_tickets)
+        y_tickets, _ = build_tickets(items, "🗽 洋基組合 (4場11注 Yankee)")
+        l15_tickets, _ = build_tickets(items, "🍀 Lucky 15 (4場15注)")
+
         c6_max = sum((budget / len(c6_tickets)) * prod(i["odds"] for i in tk) for tk in c6_tickets)
+        y_max = sum((budget / len(y_tickets)) * prod(i["odds"] for i in tk) for tk in y_tickets)
+        l15_max = sum((budget / len(l15_tickets)) * prod(i["odds"] for i in tk) for tk in l15_tickets)
 
         st.markdown(f"""
-- **中 2 場**：4串6 與 Yankee 都**至少命中 1 注 2串1**，皆開始獲利（門檻相同）。
-- **中 3 場**：4串6 中 **3 注 2串1**；Yankee 中 **3 注 2串1 + 1 注 3串1**，報酬開始領先。
+- **中 1 場**：僅 **Lucky 15** 有保底派彩（命中 1 注單場）。
+- **中 2 場**：三種組合皆開始獲利。
 - **全中 4 場最高派彩**：
   - **4 串 6 (6注)**：**{curr_symbol} {c6_max:,.2f}**
   - **Yankee (11注)**：**{curr_symbol} {y_max:,.2f}**（含 4串1 高倍率疊加）
+  - **Lucky 15 (15注)**：**{curr_symbol} {l15_max:,.2f}**（覆蓋單場至 4串1）
         """)
 
 
-@st.fragment
+@st.fragment(run_every="60s")
 def board(df: pd.DataFrame, mode: str, budget: float, curr_symbol: str):
+    now_utc = dt.datetime.now(dt.timezone.utc)
+
+    # 1. 自動清理購物車內已開賽的過期注單
+    expired_items = []
+    for item_id, record in list(st.session_state.cart.items()):
+        cdt = record.get("commence_dt")
+        if cdt is not None and cdt <= now_utc:
+            expired_items.append(record.get("label") or record.get("pick", item_id))
+            st.session_state.cart.pop(item_id, None)
+            st.session_state.pop(f"chk_{item_id}", None)
+
+    if expired_items:
+        msg = f"已自動移除 {len(expired_items)} 筆已開賽的過期注單：{'、'.join(expired_items)}"
+        st.warning(f"⏰ {msg}")
+        st.toast(msg, icon="⏰")
+
+    # 2. 過濾尚未開賽的賽事
+    active_df = df[df["commence_dt"] > now_utc]
+
+    # 取得購物車中已勾選的 match_id 集合，方便標示狀態
+    selected_matches = {rec["match_id"] for rec in st.session_state.cart.values()}
+
     left, right = st.columns([7, 5])
 
     with left:
-        if df.empty:
-            st.warning("無符合條件的選項")
-        for _, g in df.groupby("match_id", sort=False):
+        if active_df.empty:
+            st.warning("目前無尚未開賽的可下注選項")
+        for match_id, g in active_df.groupby("match_id", sort=False):
             f = g.iloc[0]
-            with st.expander(f"🏆 {f.match}  ⏰ {f.time}", expanded=True):
+            countdown = format_countdown(f.commence_dt, now_utc)
+            badge = " ｜ ✅ 已選" if match_id in selected_matches else ""
+            with st.expander(f"🏆 {f.match} ｜ ⏰ {f.time} ｜ ⏳ {countdown}{badge}", expanded=True):
                 for typ, tg in g.groupby("type", sort=False):
                     st.markdown(f"**【{typ}】**")
                     for r in tg.to_dict("records"):
@@ -356,7 +444,7 @@ def board(df: pd.DataFrame, mode: str, budget: float, curr_symbol: str):
         if cart_items:
             betslip(cart_items, mode, budget, curr_symbol)
         else:
-            st.info("👈 請在左側勾選賽事，即可進行富士組合、Yankee 洋基組合與 4 串 6 的試算！")
+            st.info("👈 請在左側勾選賽事，即可進行 Trixie、富士組合、Yankee、Lucky 15 與 4 串 6 的試算！")
 
 
 def custom_odds_input_panel(curr_symbol: str):
@@ -380,6 +468,91 @@ def custom_odds_input_panel(curr_symbol: str):
 - **投注金額**：`{curr_symbol} {custom_budget:,.2f}`
 - 💰 **命中預計派彩**：`{curr_symbol} {est_payout:,.2f}`
     """)
+
+
+def analytics_panel(df: pd.DataFrame):
+    st.subheader("🧮 盤口統計分析：EV 與共識機率分佈")
+
+    if df.empty:
+        st.info("目前無可分析的賽事數據。")
+        return
+
+    # 1. 頂部關鍵指標
+    ev_pos = df[df["ev"] > 0]
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("總盤口數", len(df))
+    c2.metric("正 EV 選項數", len(ev_pos))
+    c3.metric("最高 EV", f"{df['ev'].max():+.3f}")
+    c4.metric("平均共識機率", f"{df['prob'].mean():.1%}")
+
+    st.markdown("---")
+
+    # 2. 圖表一與二：EV 排行與各玩法平均機率
+    col_left, col_right = st.columns(2)
+    with col_left:
+        st.markdown("#### 📈 期望值 (EV) 最高前 15 名")
+        top_ev = df.sort_values("ev", ascending=False).head(15).copy()
+        top_ev["項目"] = top_ev["label"] + " (" + top_ev["type"] + ")"
+        st.bar_chart(top_ev.set_index("項目")["ev"], color="#34d399")
+
+    with col_right:
+        st.markdown("#### 🎯 各玩法平均共識機率 (%)")
+        prob_by_type = (df.groupby("type")["prob"].mean() * 100).round(1)
+        st.bar_chart(prob_by_type, color="#38bdf8")
+
+    # 3. 圖表三：Plotly Express 互動式散佈圖
+    st.markdown("#### 🔍 共識機率 vs EV 散佈分佈（滑鼠懸停查看詳情）")
+    st.caption("往右上角分佈的點代表同時具備較高的共識機率與較佳的期望值 (EV)。")
+
+    scatter_df = df.copy()
+    scatter_df["機率 (%)"] = (scatter_df["prob"] * 100).round(1)
+
+    fig = px.scatter(
+        scatter_df,
+        x="機率 (%)",
+        y="ev",
+        color="type",
+        size="odds",
+        size_max=20,
+        hover_name="match",
+        custom_data=["time", "type", "label", "odds", "prob", "ev"],
+        labels={"type": "玩法", "ev": "期望值 (EV)", "機率 (%)": "共識機率 (%)"},
+        template="plotly_dark",
+    )
+
+    fig.update_traces(
+        hovertemplate=(
+            "<b>%{hovertext}</b><br>"
+            "⏰ 開賽：%{customdata[0]}<br>"
+            "🎯 玩法：%{customdata[1]}｜%{customdata[2]}<br>"
+            "💰 賠率：<b>%{customdata[3]:.2f}</b><br>"
+            "📊 共識機率：<b>%{customdata[4]:.1%}</b><br>"
+            "📈 EV：<b>%{customdata[5]:+.3f}</b>"
+            "<extra></extra>"
+        )
+    )
+
+    fig.add_hline(
+        y=0,
+        line_dash="dash",
+        line_color="#94a3b8",
+        annotation_text="EV = 0（基準線）",
+        annotation_position="bottom right",
+    )
+    fig.update_layout(height=480, legend_title_text="玩法")
+    st.plotly_chart(fig, use_container_width=True)
+
+    # 4. 正 EV 精選明細表
+    if not ev_pos.empty:
+        st.markdown("#### 💎 正 EV (EV > 0) 選項清單")
+        show_cols = ["match", "time", "type", "label", "odds", "prob", "ev"]
+        ev_table = ev_pos.sort_values("ev", ascending=False)[show_cols].copy()
+        ev_table.columns = ["賽事", "開賽時間", "玩法", "選項", "賠率", "共識機率", "EV"]
+        ev_table["共識機率"] = ev_table["共識機率"].map(lambda x: f"{x:.1%}")
+        ev_table["EV"] = ev_table["EV"].map(lambda x: f"{x:+.3f}")
+        st.dataframe(ev_table, use_container_width=True, hide_index=True)
+    else:
+        st.info("目前尚未發現正 EV (EV > 0) 的選項。")
 
 
 # ---------------------------- 主程式 ----------------------------
@@ -448,4 +621,4 @@ with t4:
     track_panel()
 
 with t5:
-    st.info("統計分析頁面建置中，未來可整合快照資料顯示賠率走勢。")
+    analytics_panel(df_all[(df_all.prob >= min_p) & df_all.type.isin(shown)])
