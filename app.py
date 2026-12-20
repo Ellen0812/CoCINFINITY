@@ -9,7 +9,7 @@ import plotly.express as px
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="⚡ ODD-HUNTER ｜ 複式組合 AI 體育決策中心", layout="wide")
+st.set_page_config(page_title="⚡ ODD-HUNTER - AI 決策中心", layout="wide")
 
 # 初始化購物車
 if "cart" not in st.session_state:
@@ -316,7 +316,7 @@ def pick_card(df: pd.DataFrame, league: str):
     st.markdown(f"""
 <div style="background:#0f172a;border:1px solid #1e3a34;border-radius:18px;padding:18px;margin-bottom:12px">
   <div style="display:flex;justify-content:space-between;align-items:center">
-    <b style="color:#fbbf24;font-size:18px">👑 今日 AI 首選 (澳門彩票 & 台灣運彩即時參考)</b>
+    <b style="color:#fbbf24;font-size:18px">👑 今日 AI 首選</b>
     <span style="background:#064e3b;color:#34d399;padding:4px 10px;border-radius:99px;font-size:12px">● 即時開盤</span>
   </div>
   <div style="margin:12px 0 8px">
@@ -448,8 +448,8 @@ def board(df: pd.DataFrame, mode: str, budget: float, curr_symbol: str):
 
 
 def custom_odds_input_panel(curr_symbol: str):
-    st.subheader("✍️ 台灣運彩 / 澳門彩票 實體賠率手動輸入與試算")
-    st.caption("輸入實體彩券行的開盤賠率，快速進行過關率與預期收益試算：")
+    st.subheader("✍️ 實體賠率手動輸入與試算")
+    st.caption("輸入開盤賠率，快速進行過關率與預期收益試算：")
 
     col1, col2 = st.columns(2)
     with col1:
@@ -560,13 +560,15 @@ if not st.session_state.get("ok"):
     _, c, _ = st.columns([1, 2, 1])
     with c:
         st.title("🔒 登入")
-        pwd = st.text_input("密碼", type="password")
-        if st.button("登入", use_container_width=True):
-            app_pwd = st.secrets.get("APP_PASSWORD")
-            if app_pwd and pwd == app_pwd:
-                st.session_state.ok = True
-                st.rerun()
-            st.error("密碼錯誤或尚未設定 APP_PASSWORD")
+        with st.form("login_form"):
+            pwd = st.text_input("密碼", type="password")
+            submitted = st.form_submit_button("登入", use_container_width=True)
+            if submitted:
+                app_pwd = st.secrets.get("APP_PASSWORD")
+                if app_pwd and pwd == app_pwd:
+                    st.session_state.ok = True
+                    st.rerun()
+                st.error("密碼錯誤或尚未設定 APP_PASSWORD")
     st.stop()
 
 sb = st.sidebar
@@ -589,8 +591,8 @@ if sb.button("🔄 刷新數據", use_container_width=True):
     load_odds.clear()
     st.rerun()
 
-st.title("⚡ ODD-HUNTER ｜ 澳門彩票 & 台灣運彩 AI 決策中心")
-st.caption(f"📡 整合 Macauslot / TSLC 即時參考盤口 ｜ 當前貨幣單位：**{curr_name} ({curr_symbol})**")
+st.title("⚡ ODD-HUNTER - AI 決策中心")
+st.caption(f"📡 整合即時參考盤口 ｜ 當前貨幣單位：**{curr_name} ({curr_symbol})**")
 
 with st.spinner("抓取數據中..."):
     df_all, err = load_odds(st.secrets.get("ODDS_API_KEY", ""), LEAGUES[cat][league])
@@ -599,7 +601,7 @@ if err:
     st.stop()
 
 pick_card(df_all, league)
-t1, t3, t2, t4, t5 = st.tabs(["📋 盤口與注單", "🤖 AI 推薦", "✍️ 實體運彩輸入", "📊 公開戰績", "🧮 統計分析"])
+t1, t3, t2, t4, t5 = st.tabs(["📋 盤口與注單", "🤖 AI 推薦", "✍️ 手動賠率試算", "📊 公開戰績", "🧮 統計分析"])
 
 with t1:
     board(df_all[(df_all.prob >= min_p) & df_all.type.isin(shown)], mode, budget, curr_symbol)
