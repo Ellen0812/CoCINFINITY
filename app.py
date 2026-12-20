@@ -145,6 +145,51 @@ def build_tickets(items: list[dict], mode: str) -> tuple[list[tuple], str | None
     return [], "未知的下注模式"
 
 
+def simulate_4pick_outcomes(items: list[dict], budget: float, curr_symbol: str) -> pd.DataFrame:
+    """枚舉 4 場賽事命中 1/2/3/4 場的所有可能，計算 4串6、Yankee 與 Lucky 15 的派彩區間與保本狀態"""
+    modes_cfg = [
+        ("4 串 6 (6注)", "⚡ 4 串 6 (4場6組2串1)"),
+        ("Yankee (11注)", "🗽 洋基組合 (4場11注 Yankee)"),
+        ("Lucky 15 (15注)", "🍀 Lucky 15 (4場15注)"),
+    ]
+    rows = []
+    for k in (1, 2, 3, 4):
+        hit_combos = list(itertools.combinations(range(4), k))
+        row = {"命中場數": f"中 {k} 場" if k < 4 else "全中 4 場"}
+        for col_name, mode_name in modes_cfg:
+            tickets, _ = build_tickets(items, mode_name)
+            unit = budget / len(tickets)
+            payouts = []
+            for hits in hit_combos:
+                hit_set = set(hits)
+                total_p = sum(
+                    unit * prod(items[idx]["odds"] for idx in tk_idx)
+                    for tk_idx in (
+                        [i for i, x in enumerate(items) if x in tk]
+                        for tk in tickets
+                    )
+                    if all(idx in hit_set for idx in tk_idx)
+                )
+                payouts.append(total_p)
+
+            lo, hi = min(payouts), max(payouts)
+            if hi == 0:
+                status = "❌ 0"
+            elif lo >= budget:
+                status = "🟢 必保本"
+            elif hi >= budget:
+                status = "🟡 有機會保本"
+            else:
+                status = "🔴 虧損"
+
+            if abs(hi - lo) < 0.01:
+                row[col_name] = f"{curr_symbol} {hi:,.2f} ({status})"
+            else:
+                row[col_name] = f"{curr_symbol} {lo:,.2f} ～ {hi:,.2f} ({status})"
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
 def clear_cart():
     """清空購物車並同步重設所有 checkbox 狀態"""
     for k in list(st.session_state.cart.keys()):
@@ -370,25 +415,19 @@ def betslip(items: list[dict], mode: str, budget: float, curr_symbol: str):
         })
     st.dataframe(pd.DataFrame(ticket_rows), use_container_width=True, hide_index=True)
 
-    # 4串6 vs Yankee vs Lucky 15 對比分析
+    # 4串6 vs Yankee vs Lucky 15 命中場數模擬表格
     if len(items) == 4 and any(k in mode for k in ("Yankee", "4 串 6", "Lucky 15")):
         st.markdown("---")
-        st.subheader("📊 4場複式組合最高派彩對比")
-        c6_tickets, _ = build_tickets(items, "⚡ 4 串 6 (4場6組2串1)")
-        y_tickets, _ = build_tickets(items, "🗽 洋基組合 (4場11注 Yankee)")
-        l15_tickets, _ = build_tickets(items, "🍀 Lucky 15 (4場15注)")
+        st.subheader("📊 4串6 vs Yankee vs Lucky 15 派彩與保本模擬表")
+        st.caption(f"總預算 **{curr_symbol} {budget:,.2f}** 平均分配至各注。區間顯示「最差組合（命中最低賠率） ～ 最佳組合（命中最高賠率）」：")
 
-        c6_max = sum((budget / len(c6_tickets)) * prod(i["odds"] for i in tk) for tk in c6_tickets)
-        y_max = sum((budget / len(y_tickets)) * prod(i["odds"] for i in tk) for tk in y_tickets)
-        l15_max = sum((budget / len(l15_tickets)) * prod(i["odds"] for i in tk) for tk in l15_tickets)
+        sim_df = simulate_4pick_outcomes(items, budget, curr_symbol)
+        st.dataframe(sim_df, use_container_width=True, hide_index=True)
 
-        st.markdown(f"""
-- **中 1 場**：僅 **Lucky 15** 有保底派彩（命中 1 注單場）。
-- **中 2 場**：三種組合皆開始獲利。
-- **全中 4 場最高派彩**：
-  - **4 串 6 (6注)**：**{curr_symbol} {c6_max:,.2f}**
-  - **Yankee (11注)**：**{curr_symbol} {y_max:,.2f}**（含 4串1 高倍率疊加）
-  - **Lucky 15 (15注)**：**{curr_symbol} {l15_max:,.2f}**（覆蓋單場至 4串1）
+        st.markdown("""
+- **🟢 必保本**：就算命中賠率最低的那幾場，派彩依然 >= 總預算。
+- **🟡 有機會保本**：視命中的場次賠率而定，高賠過關可保本獲利。
+- **🔴 虧損**：該命中場數下，所有組合派彩皆低於總預算。
         """)
 
 
